@@ -1,1 +1,128 @@
-const express = require('express');const { PrismaClient } = require('@prisma/client');const cors = require('cors');const app = express();const prisma = new PrismaClient();app.use(cors());app.use(express.json());const cache = new Map();// GET /tasksapp.get('/tasks', async (req, res) => {  try {    // BUG 2: Global cache key logic (Used for EVERYTHING)    const cacheKey = 'global_data_key';        if (cache.has(cacheKey)) {      console.log('Serving from cache');      const cachedResult = cache.get(cacheKey);      // BUG 4: Missing await simulation -> If store promise, wait for it here      // But let's say the student forgets to even wait for it here or the code fails      return res.status(200).json(cachedResult);    }    // BUG 4: Missing await (Promise stored in cache)    const tasksPromise = prisma.task.findMany();    cache.set(cacheKey, tasksPromise);         const tasks = await tasksPromise;    res.status(200).json(tasks);  } catch (err) {    // BUG 8: Errors swallowed    console.log('Error fetching tasks', err);  }});// GET /tasks/:idapp.get('/tasks/:id', async (req, res) => {  const { id } = req.params;  const cacheKey = `task_${id}`;  try {    if (cache.has(cacheKey)) {      // BUG 5: Null values cached permanently      // If we cached null, we just return it      return res.status(200).json(cache.get(cacheKey));    }    const task = await prisma.task.findUnique({      where: { id: parseInt(id) }    });    // BUG 5: Cached even if null    cache.set(cacheKey, task);        // BUG 6: Wrong status codes (200 everywhere)    res.status(200).json(task);  } catch (err) {    console.log('Error fetching task', err);  }});// POST /tasksapp.post('/tasks', async (req, res) => {  const { title, description, price } = req.body;  try {    const newTask = await prisma.task.create({      data: { title, description, price: parseFloat(price) }    });    // BUG 4: Missing await simulation - storing a promise    // Wait, if I use the return value it's fine.     // Let's just create a messy caching logic here too    // Note: No invalidation of the 'all_tasks_data' key here        // BUG 6: Wrong status code (should be 201)    res.status(200).json(newTask);  } catch (err) {    console.log('Error creating task', err);  }});// DELETE /tasks/:idapp.delete('/tasks/:id', async (req, res) => {  const { id } = req.params;  try {    await prisma.task.delete({      where: { id: parseInt(id) }    });    // BUG 1: Cache NOT invalidated after delete!    // The list in 'all_tasks_data' and 'task_id' still exist        // BUG 6: Wrong status code (should be 204 or 200 with message)    res.status(200).json({ message: 'Deleted' });  } catch (err) {    console.log('Error deleting task', err);  }});const PORT = 5000;app.listen(PORT, () => {  console.log(`Broken Server running on http://localhost:${PORT}`);});
+const express = require('express');
+const cors = require('cors');
+const CacheService = require('./services/cacheService');
+const TaskService = require('./services/taskService');
+
+const app = express();
+const cache = new CacheService();
+const taskService = new TaskService(cache);
+
+app.use(cors());
+app.use(express.json());
+
+function parseTaskId(value) {
+  const id = Number.parseInt(value, 10);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function buildTaskPayload(body) {
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
+  const price = Number.parseFloat(body.price);
+
+  if (!title || !description || !Number.isFinite(price) || price < 0) {
+    return null;
+  }
+
+  return { title, description, price };
+}
+
+app.get('/tasks', async (req, res) => {
+  try {
+    const tasks = await taskService.getAllTasks();
+    res.status(200).json(tasks);
+  } catch (error) {
+    console.error('Error fetching tasks:', error);
+    res.status(500).json({ error: 'Failed to fetch tasks' });
+  }
+});
+
+app.get('/tasks/:id', async (req, res) => {
+  const id = parseTaskId(req.params.id);
+
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid task id' });
+  }
+
+  try {
+    const task = await taskService.getTaskById(id);
+
+    if (!task) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+
+    return res.status(200).json(task);
+  } catch (error) {
+    console.error('Error fetching task:', error);
+    return res.status(500).json({ error: 'Failed to fetch task' });
+  }
+});
+
+app.post('/tasks', async (req, res) => {
+  const payload = buildTaskPayload(req.body);
+
+  if (!payload) {
+    return res.status(400).json({ error: 'Invalid task payload' });
+  }
+
+  try {
+    const newTask = await taskService.createTask(payload);
+    return res.status(201).json(newTask);
+  } catch (error) {
+    console.error('Error creating task:', error);
+    return res.status(500).json({ error: 'Failed to create task' });
+  }
+});
+
+app.put('/tasks/:id', async (req, res) => {
+  const id = parseTaskId(req.params.id);
+
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid task id' });
+  }
+
+  const payload = buildTaskPayload(req.body);
+
+  if (!payload) {
+    return res.status(400).json({ error: 'Invalid task payload' });
+  }
+
+  try {
+    const updatedTask = await taskService.updateTask(id, payload);
+
+    if (!updatedTask) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+
+    return res.status(200).json(updatedTask);
+  } catch (error) {
+    console.error('Error updating task:', error);
+    return res.status(500).json({ error: 'Failed to update task' });
+  }
+});
+
+app.delete('/tasks/:id', async (req, res) => {
+  const id = parseTaskId(req.params.id);
+
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid task id' });
+  }
+
+  try {
+    const deletedTask = await taskService.deleteTask(id);
+
+    if (!deletedTask) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+
+    return res.status(204).send();
+  } catch (error) {
+    console.error('Error deleting task:', error);
+    return res.status(500).json({ error: 'Failed to delete task' });
+  }
+});
+
+const PORT = 5000;
+app.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+});
